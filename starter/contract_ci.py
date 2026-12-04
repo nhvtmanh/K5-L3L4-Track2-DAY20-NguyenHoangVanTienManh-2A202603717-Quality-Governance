@@ -218,10 +218,15 @@ def contract_gate(base: Contract, proposed: Contract, migration: Migration | Non
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44, Ch6 s59–s66 và s95.
     """
     # 1. Validate contract structure and identity
+    base_document = base.document
+    proposed_document = proposed.document
+
     if (
-        not valid_contract(base)
+        not isinstance(base_document, dict)
+        or not isinstance(proposed_document, dict)
+        or not valid_contract(base)
         or not valid_contract(proposed)
-        or base.document["id"] != proposed.document["id"]
+        or base_document["id"] != proposed_document["id"]
     ):
         return CiResult(
             "BLOCK",
@@ -261,7 +266,7 @@ def contract_gate(base: Contract, proposed: Contract, migration: Migration | Non
 
     # 4. Major changes require trusted consumer approvals
     if major_increased:
-        target_version = proposed.document["version"]
+        target_version = proposed_document["version"]
 
         approved_consumers = {
             approval.consumer_id
