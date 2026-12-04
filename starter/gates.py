@@ -20,14 +20,44 @@ def validate_envelope(raw: object) -> str | None:
     """
     if not isinstance(raw, dict) or raw.get("op") not in ("c", "u"):
         return "BAD_OP"
+
     after = raw.get("after")
     if not isinstance(after, dict):
         return "MISSING_AFTER"
+
     source = raw.get("source")
     if not isinstance(source, dict):
         return "MISSING_SOURCE"
-    # parse_utc(value) báo ValueError khi mốc không phải ISO 8601 UTC có Z.
-    raise NotImplementedError("TODO CP2: validate_envelope")
+
+    order_id = after.get("order_id")
+    if not isinstance(order_id, str) or not order_id.strip():
+        return "EMPTY_ORDER_ID"
+
+    source_seq = source.get("source_seq")
+    if (
+        not isinstance(source_seq, int)
+        or isinstance(source_seq, bool)
+        or not 0 <= source_seq < 2**63
+    ):
+        return "BAD_SOURCE_SEQ"
+
+    event_at = after.get("event_at")
+    ingest_ts = raw.get("ingest_ts")
+
+    if not isinstance(event_at, str) or not isinstance(ingest_ts, str):
+        return "BAD_TIMESTAMP"
+
+    try:
+        parse_utc(event_at)
+        parse_utc(ingest_ts)
+    except ValueError:
+        return "BAD_TIMESTAMP"
+
+    ingest_id = raw.get("ingest_id")
+    if not isinstance(ingest_id, str) or not ingest_id.strip():
+        return "BAD_INGEST_ID"
+
+    return None
 
 
 def deduplicate(events: list[Event]) -> DedupResult:
@@ -38,7 +68,37 @@ def deduplicate(events: list[Event]) -> DedupResult:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44.
     """
-    raise NotImplementedError("TODO CP2: deduplicate")
+    kept: list[Event] = []
+    replayed_ids: list[str] = []
+    quarantined_ids: list[str] = []
+
+    groups = group_by_key(events)
+
+    for key in sorted(groups):
+        group = sorted(
+            groups[key],
+            key=lambda event: (event.ingest_ts, event.ingest_id),
+        )
+
+        payloads = {event.payload for event in group}
+
+        if len(payloads) > 1:
+            quarantined_ids.extend(
+                event.ingest_id for event in group
+            )
+            continue
+
+        kept.append(group[0])
+
+        replayed_ids.extend(
+            event.ingest_id for event in group[1:]
+        )
+
+    return DedupResult(
+        kept=kept,
+        replayed_ids=sorted(replayed_ids),
+        quarantined_ids=sorted(quarantined_ids),
+    )
 
 
 def reconcile(con: DuckDBPyConnection, candidate_id: str, cutoff: datetime) -> GateResult:
@@ -52,4 +112,36 @@ def reconcile(con: DuckDBPyConnection, candidate_id: str, cutoff: datetime) -> G
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44.
     """
-    raise NotImplementedError("TODO CP2: reconcile")
+    upstream_hold, silver_count, group_diffs = compare_groups(
+        con, candidate_id, cutoff
+    )
+
+    if upstream_hold:
+        return GateResult(
+            decision="HOLD",
+            reason="UPSTREAM_HOLD",
+        )
+
+    if silver_count == 0:
+        return GateResult(
+            decision="HOLD",
+            reason="EMPTY_SILVER",
+            group_diffs=group_diffs,
+        )
+
+    if group_diffs:
+        order_diffs = compare_orders(
+            con, candidate_id, cutoff
+        )
+
+        return GateResult(
+            decision="HOLD",
+            reason="GROUP_MISMATCH",
+            group_diffs=group_diffs,
+            order_diffs=order_diffs,
+        )
+
+    return GateResult(
+        decision="PUBLISH",
+        reason="RECONCILED",
+    )
