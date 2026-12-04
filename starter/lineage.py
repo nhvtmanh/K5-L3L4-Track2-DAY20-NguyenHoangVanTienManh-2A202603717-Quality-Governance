@@ -32,9 +32,32 @@ def build_run_event(context: RunContext, event_type: str, inputs: list[DatasetRe
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58, Ch7 s75–s77 và s96.
     """
     if event_type not in {"START", "COMPLETE", "FAIL"}:
-        raise ValueError("Loại sự kiện lineage chưa được hỗ trợ")
-    sources = [dataset(ref) for ref in sorted(inputs)]
-    raise NotImplementedError("TODO CP4: build_run_event")
+        raise ValueError(
+            "Loại sự kiện lineage chưa được hỗ trợ"
+        )
+
+    sources = [
+        dataset(ref)
+        for ref in sorted(inputs)
+    ]
+
+    targets: list[dict] = []
+
+    if event_type == "COMPLETE":
+        targets = [
+            dataset(
+                ref,
+                column_lineage_facet(ref, column_edges),
+            )
+            for ref in sorted(outputs)
+        ]
+
+    return to_wire(
+        context,
+        event_type,
+        sources,
+        targets,
+    )
 
 
 def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
@@ -50,4 +73,110 @@ def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58, Ch7 s75–s77 và s96.
     """
-    raise NotImplementedError("TODO CP4: trace_impact")
+    # 1. Group events belonging to the requested batch
+    runs: dict[str, list[dict]] = defaultdict(list)
+
+    for event in events:
+        run_id = event["run"]["runId"]
+
+        if run_id in run_ids:
+            runs[run_id].append(event)
+
+    # 2. Extract observed edges from successful runs
+    observed: set[ColumnEdge] = set()
+
+    for run_events in runs.values():
+        ordered = sorted(
+            run_events,
+            key=lambda event: event["eventTime"],
+        )
+
+        if len(ordered) != 2:
+            continue
+
+        start, complete = ordered
+
+        if (
+            start["eventType"] != "START"
+            or complete["eventType"] != "COMPLETE"
+        ):
+            continue
+
+        start_job = (
+            start["job"]["namespace"],
+            start["job"]["name"],
+        )
+
+        complete_job = (
+            complete["job"]["namespace"],
+            complete["job"]["name"],
+        )
+
+        if start_job != complete_job:
+            continue
+
+        # Only successful terminal events contribute edges
+        for output in complete.get("outputs", []):
+            fields = (
+                output.get("facets", {})
+                .get("columnLineage", {})
+                .get("fields", {})
+            )
+
+            for field, lineage in fields.items():
+                target = ColumnRef(
+                    namespace=output["namespace"],
+                    name=output["name"],
+                    field=field,
+                )
+
+                for input_field in lineage.get("inputFields", []):
+                    source = ColumnRef(
+                        namespace=input_field["namespace"],
+                        name=input_field["name"],
+                        field=input_field["field"],
+                    )
+
+                    observed.add(
+                        ColumnEdge(
+                            source=source,
+                            target=target,
+                        )
+                    )
+
+    # 3. Calculate coverage against expected edges
+    covered_count = len(observed & expected_edges)
+
+    coverage = f"{covered_count}/{len(expected_edges)}"
+
+    # 4. Traverse the observed and combined graphs
+    confirmed = reachable(origin, observed)
+
+    possible = reachable(
+        origin,
+        observed | expected_edges,
+    )
+
+    # 5. Classify impacts and select paths
+    impacts: dict[str, str] = {}
+    paths: dict[str, list[ColumnRef]] = {}
+
+    for target in sorted(possible):
+        if target == origin:
+            continue
+
+        key = f"{target.name}/{target.field}"
+
+        if target in confirmed:
+            impacts[key] = "CONFIRMED_IMPACT"
+            paths[key] = confirmed[target]
+        else:
+            impacts[key] = "POSSIBLE_IMPACT"
+            paths[key] = possible[target]
+
+    return ImpactResult(
+        coverage=coverage,
+        observed_edges=sorted(observed),
+        impacts=impacts,
+        paths=paths,
+    )
