@@ -25,7 +25,158 @@ def classify_changes(base: Contract, proposed: Contract) -> list[Change]:
         changes.append(Change(field, "ADD", classification, after=new[field]))
     # Cột chung: dùng logical_type, enum, required, description, classification.
     # Khóa chính: so contract_primary_key(base) với contract_primary_key(proposed).
-    raise NotImplementedError("TODO CP3: classify_changes")
+    old = contract_columns(base)
+    new = contract_columns(proposed)
+
+    changes: list[Change] = []
+
+    # 1. Removed columns
+    for field in sorted(old.keys() - new.keys()):
+        changes.append(
+            Change(field, "REMOVE", "BREAKING", old[field])
+        )
+
+    # 2. Added columns
+    for field in sorted(new.keys() - old.keys()):
+        classification = (
+            "BREAKING"
+            if new[field].get("required")
+            else "COMPATIBLE"
+        )
+
+        changes.append(
+            Change(
+                field,
+                "ADD",
+                classification,
+                after=new[field],
+            )
+        )
+
+    # 3. Common columns
+    for field in sorted(old.keys() & new.keys()):
+        before = old[field]
+        after = new[field]
+
+        # Logical type
+        old_type = logical_type(before)
+        new_type = logical_type(after)
+
+        if old_type != new_type:
+            classification = (
+                "COMPATIBLE"
+                if (old_type, new_type) == ("int", "bigint")
+                else "BREAKING"
+            )
+
+            changes.append(
+                Change(
+                    field,
+                    "TYPE",
+                    classification,
+                    old_type,
+                    new_type,
+                )
+            )
+
+        # Required / optional
+        old_required = bool(before.get("required", False))
+        new_required = bool(after.get("required", False))
+
+        if old_required != new_required:
+            classification = (
+                "BREAKING"
+                if new_required
+                else "COMPATIBLE"
+            )
+
+            changes.append(
+                Change(
+                    field,
+                    "REQUIRED",
+                    classification,
+                    old_required,
+                    new_required,
+                )
+            )
+
+        # Enum domain
+        old_enum = enum(before)
+        new_enum = enum(after)
+
+        old_domain = (
+            None if old_enum is None else set(old_enum)
+        )
+        new_domain = (
+            None if new_enum is None else set(new_enum)
+        )
+
+        if old_domain != new_domain:
+            if new_domain is None:
+                classification = "COMPATIBLE"
+            elif old_domain is None:
+                classification = "BREAKING"
+            elif old_domain <= new_domain:
+                classification = "COMPATIBLE"
+            else:
+                classification = "BREAKING"
+
+            changes.append(
+                Change(
+                    field,
+                    "ENUM",
+                    classification,
+                    old_enum,
+                    new_enum,
+                )
+            )
+
+        # Description
+        old_description = before.get("description")
+        new_description = after.get("description")
+
+        if old_description != new_description:
+            changes.append(
+                Change(
+                    field,
+                    "DESCRIPTION",
+                    "COMPATIBLE",
+                    old_description,
+                    new_description,
+                )
+            )
+
+        # Data classification
+        old_classification = before.get("classification")
+        new_classification = after.get("classification")
+
+        if old_classification != new_classification:
+            changes.append(
+                Change(
+                    field,
+                    "CLASSIFICATION",
+                    "COMPATIBLE",
+                    old_classification,
+                    new_classification,
+                )
+            )
+
+    # 4. Primary key
+    old_pk = contract_primary_key(base)
+    new_pk = contract_primary_key(proposed)
+
+    if old_pk != new_pk:
+        changes.append(
+            Change(
+                "primary_key",
+                "PRIMARY_KEY",
+                "BREAKING",
+                old_pk,
+                new_pk,
+            )
+        )
+
+    return changes
 
 
 def required_bump(changes: list[Change]) -> Literal["major", "minor", "patch"]:
@@ -36,7 +187,19 @@ def required_bump(changes: list[Change]) -> Literal["major", "minor", "patch"]:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44, Ch6 s59–s66 và s95.
     """
-    raise NotImplementedError("TODO CP3: required_bump")
+    if any(
+        change.classification == "BREAKING"
+        for change in changes
+    ):
+        return "major"
+
+    if any(
+        change.kind != "DESCRIPTION"
+        for change in changes
+    ):
+        return "minor"
+
+    return "patch"
 
 
 def contract_gate(base: Contract, proposed: Contract, migration: Migration | None,
@@ -54,8 +217,102 @@ def contract_gate(base: Contract, proposed: Contract, migration: Migration | Non
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44, Ch6 s59–s66 và s95.
     """
-    if (not valid_contract(base) or not valid_contract(proposed)
-            or base.document["id"] != proposed.document["id"]):
-        return CiResult("BLOCK", "INVALID_CONTRACT")
+    # 1. Validate contract structure and identity
+    if (
+        not valid_contract(base)
+        or not valid_contract(proposed)
+        or base.document["id"] != proposed.document["id"]
+    ):
+        return CiResult(
+            "BLOCK",
+            "INVALID_CONTRACT",
+        )
+
     changes = classify_changes(base, proposed)
-    raise NotImplementedError("TODO CP3: contract_gate")
+    bump = required_bump(changes)
+
+    old_version = version(base)
+    new_version = version(proposed)
+
+    major_increased = new_version[0] > old_version[0]
+
+    # 2. Breaking changes require a major bump
+    if bump == "major" and not major_increased:
+        return CiResult(
+            "BLOCK",
+            "BREAKING_REQUIRES_MAJOR",
+            changes=changes,
+        )
+
+    # 3. Validate minimum version bump
+    if (
+        new_version <= old_version
+        or (
+            bump == "minor"
+            and not major_increased
+            and new_version[1] <= old_version[1]
+        )
+    ):
+        return CiResult(
+            "BLOCK",
+            "VERSION_BUMP_TOO_SMALL",
+            changes=changes,
+        )
+
+    # 4. Major changes require trusted consumer approvals
+    if major_increased:
+        target_version = proposed.document["version"]
+
+        approved_consumers = {
+            approval.consumer_id
+            for approval in trusted_approvals
+            if approval.to_version == target_version
+            and approval.candidate_sha256 == proposed.sha256
+        }
+
+        if not (
+            ownership.required_consumers
+            <= approved_consumers
+        ):
+            return CiResult(
+                "BLOCK",
+                "MISSING_CONSUMER_APPROVAL",
+                changes=changes,
+            )
+
+        # 5. Validate migration
+        if not migration_matches(
+            base, proposed, migration
+        ):
+            return CiResult(
+                "BLOCK",
+                "MIGRATION_MISMATCH",
+                changes=changes,
+            )
+
+    # 6. Validate fixture
+    active_migration = migration if major_increased else None
+
+    if not fixture_valid(
+        proposed,
+        rows,
+        active_migration,
+    ):
+        return CiResult(
+            "BLOCK",
+            "FIXTURE_FAILED",
+            fixture_check="FAIL",
+            changes=changes,
+        )
+
+    # 7. All conditions passed
+    return CiResult(
+        decision="PASS",
+        reason=(
+            "MIGRATION_VERIFIED"
+            if major_increased
+            else "COMPATIBLE_CHANGE"
+        ),
+        fixture_check="PASS",
+        changes=changes,
+    )
